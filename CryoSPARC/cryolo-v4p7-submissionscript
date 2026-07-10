@@ -1,0 +1,21 @@
+#!/bin/bash -l
+
+#SBATCH --job-name cryosparc_crYOLO
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --mem 90GB
+#SBATCH --time 6:00:00
+#SBATCH -o /work/yourfolder/logfiles/cryolo-%j.out
+#SBATCH -e /work/yourfolder/logfiles/cryolo-%j.err 
+#SBATCH -A youraccount
+
+module load gcc cuda python
+source /programs/sbgrid.shrc
+source ~/venvs/env-tools-py370/bin/activate
+echo ${SLURM_ARRAY_TASK_ID}
+python ~/tools/cryolo_cs.py "$@"
+
+
