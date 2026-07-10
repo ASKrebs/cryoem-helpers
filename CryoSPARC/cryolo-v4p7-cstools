@@ -1,0 +1,218 @@
+# Usage examples:
+#
+#   Picking only (pre-trained model):
+#     sbatch cluster_cryolo.sh \
+#         --project P4 --workspace W31 --picking-job J2206 \
+#         --model /work/upthomae/SPA/YOLO/gmodel_phosnet_202005_N63_c17.h5
+#
+#   Training a new model, then picking:
+#     sbatch cluster_cryolo.sh \
+#         --project P4 --workspace W29 --picking-job J2126 \
+#         --train --training-job J2170
+#
+#   Array job (picks split_0, split_1, split_2 in parallel):
+#     sbatch --array=0-2 cluster_cryolo.sh \
+#         --project P4 --workspace W31 --picking-job J2206 \
+#         --model /work/upthomae/SPA/YOLO/gmodel_phosnet_202005_N63_c17.h5
+
+import argparse
+import os
+import re
+from pathlib import Path
+from cryosparc.tools import CryoSPARC
+from io import StringIO
+import numpy as np
+from numpy.core import records
+from cryosparc import star
+from cryosparc.dataset import Dataset
+
+##################################################################################################################################################
+#    ARGUMENTS                                                                                                                                   #
+##################################################################################################################################################
+
+parser = argparse.ArgumentParser(description="crYOLO particle picking via CryoSPARC external job")
+
+# Mandatory
+parser.add_argument("--project",    required=True,  help="CryoSPARC project number (e.g. P4)")
+parser.add_argument("--workspace",  required=True,  help="CryoSPARC workspace number (e.g. W31)")
+parser.add_argument("--picking-job",required=True,  dest="picking_job",  help="Job number with micrographs to pick (e.g. J2206)")
+
+# Optional picking settings
+parser.add_argument("--picking-output",  default=None,  dest="picking_output",  help="Output group for picking job. Auto-detected from .csg files if not provided (fallback: exposures)")
+parser.add_argument("--threshold",       default="0.3",                                help="crYOLO picking threshold (default: 0.3)")
+parser.add_argument("--gpu",             default=0,  type=int,                         help="GPU number to use (default: 0)")
+
+# Training mode
+parser.add_argument("--train",           action="store_true",                           help="Train a new model before picking")
+parser.add_argument("--training-job",    dest="training_job",                           help="Job number for training micrographs and particles (required with --train)")
+parser.add_argument("--training-micrographs-output", default="exposures_rejected", dest="training_micrographs_output", help="Output group for training micrographs (default: exposures_rejected)")
+parser.add_argument("--training-particles-output",   default="particles_rejected",  dest="training_particles_output",  help="Output group for training particles (default: particles_rejected)")
+parser.add_argument("--model",           help="Path to pre-trained model .h5 file (required without --train)")
+
+args = parser.parse_args()
+
+if args.train and args.training_job is None:
+    parser.error("--training-job is required when --train is set")
+if not args.train and args.model is None:
+    parser.error("--model is required when not using --train")
+
+# CryoSPARC Master Settings
+cs_host    = "izar3.hpc.epfl.ch"    # URL of CryoSPARC Master instance
+cs_port    = 30000                  # Port of CryoSPARC Master instance
+cs_email   = "fakename@epfl.ch"      # Email address of your CryoSPARC account
+cs_pass    = "password"              # Password for your CryoSPARC account
+cs_license = "bbbbbsklffjsalfdiwos"              # License key for your CryoSPARC instance
+
+job_title                   = "crYOLO Picks"
+cs_project                  = args.project
+cs_workspace                = args.workspace
+picking_micrographs         = args.picking_job
+training_job                = args.training_job
+training_micrographs_output = args.training_micrographs_output
+training_particles_output   = args.training_particles_output
+training_model              = "cryolo_model.h5" if args.train else args.model
+threshold                   = args.threshold
+gpu_number                  = args.gpu
+
+#################################################################################################################################################
+
+#Setup CryoSPARC Connection
+cs = CryoSPARC(host=cs_host, base_port=cs_port, email=cs_email, password=cs_pass, license=cs_license)
+assert cs.test_connection()
+
+#Setup Job
+project = cs.find_project(cs_project)
+
+# Resolve picking output: explicit arg > .csg file detection in project dir > fallback
+if args.picking_output is not None:
+    picking_micrographs_output = args.picking_output
+else:
+    project_dir = Path(project.dir())
+    job_dir = project_dir / picking_micrographs
+    csg_files = (sorted(job_dir.glob("*_exposures.csg")) +
+                 sorted(job_dir.glob("*_micrographs.csg")) +
+                 sorted(job_dir.glob("*_split_*.csg")))
+    if csg_files:
+        detected = re.match(r"J\d+_(exposures|micrographs|split)(?:_\d+)?\.csg", csg_files[0].name).group(1)
+        picking_micrographs_output = detected
+        print(f"Auto-detected picking output from '{csg_files[0].name}': '{picking_micrographs_output}'")
+    else:
+        picking_micrographs_output = "exposures"
+        print("No .csg file found in project directory, using fallback picking output: 'exposures'")
+
+# SLURM array support: if submitted with --array, append task ID to picking output
+array_id = os.environ.get("SLURM_ARRAY_TASK_ID")
+if array_id is not None:
+    picking_micrographs_output = picking_micrographs_output + "_" + array_id
+    print(f"SLURM array task {array_id}: picking from output '{picking_micrographs_output}'")
+else:
+    print("Standard submission - no SLURM array")
+
+job = project.create_external_job(cs_workspace, title=job_title)
+if args.train:
+    job.connect("train_micrographs", training_job, training_micrographs_output, slots=["micrograph_blob"]) #Micrographs to use as input to training network
+    job.connect("train_particles", training_job, training_particles_output, slots=["location"]) #Particles to use as input to training network
+job.connect("all_micrographs", picking_micrographs, picking_micrographs_output, slots=["micrograph_blob"]) #Micrographs to pick from
+job.add_output("particle", "predicted_particles", slots=["location", "pick_stats"]) #Initialize output
+
+job.start() #Initializes an external job
+
+#Create necessary directory structure
+job.mkdir("full_data")
+job.mkdir("train_image")
+job.mkdir("train_annot")
+
+
+all_micrographs = job.load_input("all_micrographs", ["micrograph_blob"])
+
+for mic in all_micrographs.rows():
+    source = mic["micrograph_blob/path"]
+    target = job.uid + "/full_data/" + source.split("/")[-1]
+    project.symlink(source, target)
+
+if args.train:
+    train_micrographs = job.load_input("train_micrographs", ["micrograph_blob"])
+    for mic in train_micrographs.rows():
+        source = mic["micrograph_blob/path"]
+        target = job.uid + "/train_image/" + source.split("/")[-1]
+        project.symlink(source, target)
+
+    job.mkdir("train_annot/STAR")
+    train_particles = job.load_input("train_particles", ["location"])
+
+    for micrograph_path, particles in train_particles.split_by("location/micrograph_path").items():
+        micrograph_name = micrograph_path.split("/")[-1]
+        star_file_name = micrograph_name.rsplit(".", 1)[0] + ".star"
+
+        mic_w = particles["location/micrograph_shape"][:, 1]
+        mic_h = particles["location/micrograph_shape"][:, 0]
+        center_x = particles["location/center_x_frac"]
+        center_y = particles["location/center_y_frac"]
+        location_x = center_x * mic_w
+        location_y = center_y * mic_h
+
+        outfile = StringIO()
+        star.write(
+            outfile,
+            records.fromarrays([location_x, location_y], names=["rlnCoordinateX", "rlnCoordinateY"]),
+        )
+        outfile.seek(0)
+        job.upload("train_annot/STAR/" + star_file_name, outfile)
+
+job.subprocess(
+    (
+    "cryolo_gui.py config config_cryolo.json 130 "
+    "--train_image_folder train_image "
+    "--train_annot_folder train_annot"
+    ).split(" "),
+    cwd=job.dir(),
+    mute=True,
+    checkpoint=True,
+)
+
+if args.train:
+    train_string = "cryolo_train.py -c config_cryolo.json -w 5 -g %s -e 15" % (gpu_number)
+    job.subprocess(
+        train_string.split(" "),
+        cwd=job.dir(),
+        mute=True,
+        checkpoint=True,
+        checkpoint_line_pattern=r"Epoch \d+/\d+",
+    )
+
+job.mkdir("boxfiles")
+
+predict_string = f"cryolo_predict.py -c config_cryolo.json -w {training_model} -i full_data -g {gpu_number} -o boxfiles -t {threshold}"
+
+job.subprocess(
+#    "cryolo_predict.py -c config_cryolo.json -w cryolo_model.h5 -i full_data -g 0 -o boxfiles -t %s".split(" ") % threshold,
+	predict_string.split(" "),
+    cwd=job.dir(),
+    mute=True,
+    checkpoint=True,
+)
+
+all_predicted = []
+for mic in all_micrographs.rows():
+    micrograph_path = mic["micrograph_blob/path"]
+    micrograph_name = micrograph_path.split("/")[-1]
+    height, width = mic["micrograph_blob/shape"]
+
+    starfile_name = micrograph_name.rsplit(".", 1)[0] + ".star"
+    starfile_path = "boxfiles/STAR/" + starfile_name
+    locations = star.read(job.dir() / starfile_path)[""]
+    center_x = locations["rlnCoordinateX"] / width
+    center_y = locations["rlnCoordinateY"] / height
+
+    predicted = job.alloc_output("predicted_particles", len(locations))
+    predicted["location/micrograph_uid"] = mic["uid"]
+    predicted["location/micrograph_path"] = mic["micrograph_blob/path"]
+    predicted["location/micrograph_shape"] = mic["micrograph_blob/shape"]
+    predicted["location/center_x_frac"] = center_x
+    predicted["location/center_y_frac"] = center_y
+    predicted["pick_stats/ncc_score"] = 0.5
+
+    all_predicted.append(predicted)
+
+job.save_output("predicted_particles", Dataset.append(*all_predicted))
+job.stop()
