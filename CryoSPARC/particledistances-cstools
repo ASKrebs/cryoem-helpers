@@ -1,0 +1,279 @@
+# Particle Distance Analysis via CryoSPARC external job
+#
+# For each micrograph shared between two particle jobs, computes the nearest-
+# neighbour distance (in Å) from every particle in set A to every particle in
+# set B.  Outputs:
+#   - particles_A_paired : set-A particles whose nearest B-neighbour is ≤ threshold
+#   - particles_B_paired : the matching set-B partners (same order)
+#   - A histogram + CDF plot logged to the job event log
+#
+# Usage:
+#   python particledistances-cstools \
+#       --project P4 --workspace W10 \
+#       --job-a J100 --output-a particles \
+#       --job-b J200 --output-b particles \
+#       --threshold 100
+#
+# Optional:
+#   --job-a-output-name   name of the output group in job A (default: auto)
+#   --job-b-output-name   name of the output group in job B (default: auto)
+
+import argparse
+import re
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from scipy.spatial import cKDTree
+
+from cryosparc.tools import CryoSPARC
+from cryosparc.dataset import Dataset
+
+###############################################################################
+# Arguments
+###############################################################################
+
+parser = argparse.ArgumentParser(
+    description="Compute nearest-neighbour distances between two particle sets "
+                "and select co-localised pairs."
+)
+
+# Mandatory
+parser.add_argument("--project",   required=True, help="CryoSPARC project (e.g. P4)")
+parser.add_argument("--workspace", required=True, help="CryoSPARC workspace (e.g. W10)")
+parser.add_argument("--job-a",     required=True, dest="job_a", help="Job with particle set A (e.g. J100)")
+parser.add_argument("--job-b",     required=True, dest="job_b", help="Job with particle set B (e.g. J200)")
+parser.add_argument("--threshold", required=True, type=float,
+                    help="Maximum nearest-neighbour distance in Å to keep a pair")
+
+# Optional output group names (auto-detected from .csg files if omitted)
+parser.add_argument("--output-a",  default=None, dest="output_a",
+                    help="Output group name in job A (default: auto-detect)")
+parser.add_argument("--output-b",  default=None, dest="output_b",
+                    help="Output group name in job B (default: auto-detect)")
+
+args = parser.parse_args()
+
+###############################################################################
+# CryoSPARC connection  –  edit these four lines for your instance
+###############################################################################
+
+cs_host    = "izar3.hpc.epfl.ch"
+cs_port    = 30000
+cs_email   = "fakename@epfl.ch"
+cs_pass    = "password"
+cs_license = "bbbbbsklffjsalfdiwos"
+
+###############################################################################
+# Helpers
+###############################################################################
+
+def _autodetect_output(project, job_uid: str, hint: Optional[str]) -> str:
+    """Return the output group name, auto-detecting from .csg files when needed."""
+    if hint is not None:
+        return hint
+    project_dir = Path(project.dir())
+    job_dir = project_dir / job_uid
+    csg_files = (
+        sorted(job_dir.glob("*_particles.csg"))
+        + sorted(job_dir.glob("*_particle.csg"))
+        + sorted(job_dir.glob("*_split_*.csg"))
+    )
+    if csg_files:
+        m = re.match(r"J\d+_(.+?)(?:\.csg)$", csg_files[0].name)
+        if m:
+            detected = m.group(1)
+            print(f"  Auto-detected output '{detected}' from '{csg_files[0].name}'")
+            return detected
+    print(f"  Could not auto-detect output for {job_uid}, falling back to 'particles'")
+    return "particles"
+
+
+def _coords_angstrom(particles: Dataset) -> np.ndarray:
+    """
+    Return (N, 2) array of particle coordinates in Å from the top-left corner
+    of their respective micrograph.  Input dataset must be for a single
+    micrograph (all rows share the same micrograph_uid).
+    """
+    shape   = particles["location/micrograph_shape"]   # (N, 2) [height, width]
+    psize   = particles["location/micrograph_psize_A"] # (N,)
+    x_frac  = particles["location/center_x_frac"]      # (N,)
+    y_frac  = particles["location/center_y_frac"]      # (N,)
+
+    height  = shape[:, 0].astype(np.float64)
+    width   = shape[:, 1].astype(np.float64)
+    psize   = psize.astype(np.float64)
+
+    x_A = x_frac * width  * psize   # Å along x
+    y_A = y_frac * height * psize   # Å along y
+    return np.stack([x_A, y_A], axis=1)
+
+
+###############################################################################
+# Connect to CryoSPARC and set up the external job
+###############################################################################
+
+cs = CryoSPARC(host=cs_host, base_port=cs_port, email=cs_email, password=cs_pass, license=cs_license)
+assert cs.test_connection()
+
+project   = cs.find_project(args.project)
+job_title = f"Particle Distances  {args.job_a} vs {args.job_b}  threshold={args.threshold:.0f}Å"
+job       = project.create_external_job(args.workspace, title=job_title)
+
+output_a = _autodetect_output(project, args.job_a, args.output_a)
+output_b = _autodetect_output(project, args.job_b, args.output_b)
+
+job.connect("particles_A", args.job_a, output_a,
+            slots=["location", "blob", "ctf"])
+job.connect("particles_B", args.job_b, output_b,
+            slots=["location", "blob", "ctf"])
+
+job.add_output("particle", "particles_A_paired",
+               slots=["location", "blob", "ctf"],
+               passthrough="particles_A",
+               title=f"Set A paired (≤{args.threshold:.0f} Å from B)")
+job.add_output("particle", "particles_B_paired",
+               slots=["location", "blob", "ctf"],
+               passthrough="particles_B",
+               title=f"Set B paired (≤{args.threshold:.0f} Å from A)")
+
+with job.run():
+
+    ###########################################################################
+    # Load inputs
+    ###########################################################################
+
+    job.log("Loading particle sets …")
+    particles_A = job.load_input("particles_A", ["location", "blob", "ctf"])
+    particles_B = job.load_input("particles_B", ["location", "blob", "ctf"])
+
+    job.log(f"  Set A: {len(particles_A):,} particles")
+    job.log(f"  Set B: {len(particles_B):,} particles")
+
+    ###########################################################################
+    # Group by micrograph
+    ###########################################################################
+
+    job.log("Grouping particles by micrograph …")
+    by_mic_A = particles_A.split_by("location/micrograph_uid")
+    by_mic_B = particles_B.split_by("location/micrograph_uid")
+
+    shared_uids = sorted(set(by_mic_A.keys()) & set(by_mic_B.keys()))
+    only_in_A   = len(by_mic_A) - len(shared_uids)
+    only_in_B   = len(by_mic_B) - len(shared_uids)
+
+    job.log(f"  Micrographs in A only : {only_in_A}")
+    job.log(f"  Micrographs in B only : {only_in_B}")
+    job.log(f"  Shared micrographs    : {len(shared_uids)}")
+
+    ###########################################################################
+    # Compute nearest-neighbour distances
+    ###########################################################################
+
+    job.log("Computing nearest-neighbour distances …")
+
+    # Indices into the original (unsplit) datasets
+    paired_idx_A: List[int] = []
+    paired_idx_B: List[int] = []
+    all_nn_distances: List[float] = []   # one entry per particle in A on shared mics
+
+    # Build a global index offset for each micrograph so we can recover the
+    # original row position in particles_A / particles_B.
+    # split_by preserves order, so we build cumulative offsets.
+    offset_A: dict[int, int] = {}
+    offset_B: dict[int, int] = {}
+    cumA = 0
+    for uid, dset in by_mic_A.items():
+        offset_A[uid] = cumA
+        cumA += len(dset)
+    cumB = 0
+    for uid, dset in by_mic_B.items():
+        offset_B[uid] = cumB
+        cumB += len(dset)
+
+    for uid in shared_uids:
+        mic_A = by_mic_A[uid]
+        mic_B = by_mic_B[uid]
+
+        coords_A = _coords_angstrom(mic_A)   # (nA, 2)
+        coords_B = _coords_angstrom(mic_B)   # (nB, 2)
+
+        tree_B = cKDTree(coords_B)
+        nn_dist, nn_idx = tree_B.query(coords_A, k=1, workers=1)
+        # nn_dist[i]  : distance in Å from A[i] to its nearest B neighbour
+        # nn_idx[i]   : local index within this micrograph's B subset
+
+        all_nn_distances.extend(nn_dist.tolist())
+
+        base_A = offset_A[uid]
+        base_B = offset_B[uid]
+
+        for local_i, (dist, local_j) in enumerate(zip(nn_dist, nn_idx)):
+            if dist <= args.threshold:
+                paired_idx_A.append(base_A + local_i)
+                paired_idx_B.append(base_B + int(local_j))
+
+    all_nn_distances = np.array(all_nn_distances)
+    job.log(f"  Total A particles on shared mics : {len(all_nn_distances):,}")
+    job.log(f"  Pairs within {args.threshold:.0f} Å          : {len(paired_idx_A):,} "
+            f"({100 * len(paired_idx_A) / max(len(all_nn_distances), 1):.1f} %)")
+
+    ###########################################################################
+    # Plot: histogram + CDF of nearest-neighbour distances
+    ###########################################################################
+
+    job.log("Generating distance plot …")
+
+    fig, (ax_hist, ax_cdf) = plt.subplots(1, 2, figsize=(10, 4))
+    fig.suptitle(
+        f"Nearest-neighbour distances: {args.job_a} → {args.job_b}\n"
+        f"(one value per set-A particle on shared micrographs)",
+        fontsize=10,
+    )
+
+    # --- histogram ---
+    max_dist = float(all_nn_distances.max()) if len(all_nn_distances) else args.threshold * 5
+    bin_width = max(1.0, args.threshold / 20)
+    bins = np.arange(0, max_dist + bin_width, bin_width)
+    ax_hist.hist(all_nn_distances, bins=bins, color="steelblue", edgecolor="none", alpha=0.85)
+    ax_hist.axvline(args.threshold, color="crimson", linewidth=1.5,
+                    linestyle="--", label=f"Threshold = {args.threshold:.0f} Å")
+    ax_hist.set_xlabel("Nearest-neighbour distance (Å)")
+    ax_hist.set_ylabel("Number of particles (set A)")
+    ax_hist.set_title("Distance histogram")
+    ax_hist.legend(fontsize=8)
+
+    # --- CDF ---
+    sorted_d = np.sort(all_nn_distances)
+    cdf = np.arange(1, len(sorted_d) + 1) / len(sorted_d)
+    ax_cdf.plot(sorted_d, cdf * 100, color="steelblue", linewidth=1.5)
+    ax_cdf.axvline(args.threshold, color="crimson", linewidth=1.5,
+                   linestyle="--", label=f"Threshold = {args.threshold:.0f} Å")
+    frac_below = float(np.mean(all_nn_distances <= args.threshold)) * 100
+    ax_cdf.axhline(frac_below, color="crimson", linewidth=1.0, linestyle=":")
+    ax_cdf.set_xlabel("Nearest-neighbour distance (Å)")
+    ax_cdf.set_ylabel("Cumulative % of set-A particles")
+    ax_cdf.set_title("Cumulative distribution (CDF)")
+    ax_cdf.set_ylim(0, 100)
+    ax_cdf.legend(fontsize=8)
+
+    fig.tight_layout()
+    job.log_plot(fig, f"NN-distance distribution  |  {len(paired_idx_A):,} pairs ≤ {args.threshold:.0f} Å")
+    plt.close(fig)
+
+    ###########################################################################
+    # Save outputs
+    ###########################################################################
+
+    job.log("Saving output particle sets …")
+
+    paired_A = particles_A.take(paired_idx_A)
+    paired_B = particles_B.take(paired_idx_B)
+
+    job.save_output("particles_A_paired", paired_A)
+    job.save_output("particles_B_paired", paired_B)
+
+    job.log(f"Done. Saved {len(paired_A):,} paired particles from each set.")
