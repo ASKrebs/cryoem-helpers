@@ -58,14 +58,16 @@ parser.add_argument("--output-b",  default=None, dest="output_b",
 args = parser.parse_args()
 
 ###############################################################################
-# CryoSPARC connection  –  edit these four lines for your instance
+# CryoSPARC connection  –  edit base_url for your instance
+#
+# Authentication is read from a stored session.  If you haven't logged in yet,
+# run once on the cluster:
+#
+#   python -m cryosparc.tools login
+#
 ###############################################################################
 
-cs_host    = "izar3.hpc.epfl.ch"
-cs_port    = 30000
-cs_email   = "fakename@epfl.ch"
-cs_pass    = "password"
-cs_license = "bbbbbsklffjsalfdiwos"
+cs_base_url = "https://myurl:443"  # <-- edit this
 
 ###############################################################################
 # Helpers
@@ -116,7 +118,7 @@ def _coords_angstrom(particles: Dataset) -> np.ndarray:
 # Connect to CryoSPARC and set up the external job
 ###############################################################################
 
-cs = CryoSPARC(host=cs_host, base_port=cs_port, email=cs_email, password=cs_pass, license=cs_license)
+cs = CryoSPARC(cs_base_url)
 assert cs.test_connection()
 
 project   = cs.find_project(args.project)
