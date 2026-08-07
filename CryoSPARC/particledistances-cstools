@@ -79,7 +79,7 @@ def _autodetect_output(project, job_uid: str, hint: Optional[str]) -> str:
     """Return the output group name, auto-detecting from .csg files when needed."""
     if hint is not None:
         return hint
-    project_dir = Path(project.dir())
+    project_dir = Path(project.dir)
     job_dir = project_dir / job_uid
     csg_files = (
         sorted(job_dir.glob("*_particles.csg"))
