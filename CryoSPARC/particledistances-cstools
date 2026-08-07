@@ -3,7 +3,7 @@
 # For each micrograph shared between two particle jobs, computes the nearest-
 # neighbour distance (in Å) from every particle in set A to every particle in
 # set B.  Outputs:
-#   - particles_A_paired : set-A particles whose nearest B-neighbour is ≤ threshold
+#   - particles_A_paired : set-A particles whose nearest B-neighbour is ≤ max-distance
 #   - particles_B_paired : the matching set-B partners (same order)
 #   - A histogram + CDF plot logged to the job event log
 #
@@ -12,7 +12,7 @@
 #       --project P4 --workspace W10 \
 #       --job-a J100 --output-a particles \
 #       --job-b J200 --output-b particles \
-#       --threshold 100
+#       --max-distance 100 [--min-distance 50]
 #
 # Optional:
 #   --job-a-output-name   name of the output group in job A (default: auto)
@@ -46,8 +46,10 @@ parser.add_argument("--project",   required=True, help="CryoSPARC project (e.g. 
 parser.add_argument("--workspace", required=True, help="CryoSPARC workspace (e.g. W10)")
 parser.add_argument("--job-a",     required=True, dest="job_a", help="Job with particle set A (e.g. J100)")
 parser.add_argument("--job-b",     required=True, dest="job_b", help="Job with particle set B (e.g. J200)")
-parser.add_argument("--threshold", required=True, type=float,
+parser.add_argument("--max-distance", required=True, type=float, dest="max_distance",
                     help="Maximum nearest-neighbour distance in Å to keep a pair")
+parser.add_argument("--min-distance", default=None, type=float, dest="min_distance",
+                    help="Minimum nearest-neighbour distance in Å to keep a pair (optional)")
 
 # Optional output group names (auto-detected from .csg files if omitted)
 parser.add_argument("--output-a",  default=None, dest="output_a",
@@ -122,7 +124,7 @@ cs = CryoSPARC(cs_base_url)
 assert cs.test_connection()
 
 project   = cs.find_project(args.project)
-job_title = f"Particle Distances  {args.job_a} vs {args.job_b}  threshold={args.threshold:.0f}Å"
+job_title = f"Particle Distances  {args.job_a} vs {args.job_b}  {args.max_distance:.0f}Å max"
 job       = project.create_external_job(args.workspace, title=job_title)
 
 output_a = _autodetect_output(project, args.job_a, args.output_a)
@@ -136,11 +138,11 @@ job.connect("particles_B", args.job_b, output_b,
 job.add_output("particle", "particles_A_paired",
                slots=["location", "blob", "ctf"],
                passthrough="particles_A",
-               title=f"Set A paired (≤{args.threshold:.0f} Å from B)")
+               title=f"Set A paired (≤{args.max_distance:.0f} Å from B)")
 job.add_output("particle", "particles_B_paired",
                slots=["location", "blob", "ctf"],
                passthrough="particles_B",
-               title=f"Set B paired (≤{args.threshold:.0f} Å from A)")
+               title=f"Set B paired (≤{args.max_distance:.0f} Å from A)")
 
 with job.run():
 
@@ -214,13 +216,14 @@ with job.run():
         base_B = offset_B[uid]
 
         for local_i, (dist, local_j) in enumerate(zip(nn_dist, nn_idx)):
-            if dist <= args.threshold:
+            if dist <= args.max_distance and (args.min_distance is None or dist >= args.min_distance):
                 paired_idx_A.append(base_A + local_i)
                 paired_idx_B.append(base_B + int(local_j))
 
     all_nn_distances = np.array(all_nn_distances)
+    min_str = f"{args.min_distance:.0f}" if args.min_distance is not None else "0"
     job.log(f"  Total A particles on shared mics : {len(all_nn_distances):,}")
-    job.log(f"  Pairs within {args.threshold:.0f} Å          : {len(paired_idx_A):,} "
+    job.log(f"  Pairs in [{min_str}, {args.max_distance:.0f}] Å       : {len(paired_idx_A):,} "
             f"({100 * len(paired_idx_A) / max(len(all_nn_distances), 1):.1f} %)")
 
     ###########################################################################
@@ -237,12 +240,15 @@ with job.run():
     )
 
     # --- histogram ---
-    max_dist = float(all_nn_distances.max()) if len(all_nn_distances) else args.threshold * 5
-    bin_width = max(1.0, args.threshold / 20)
+    max_dist = float(all_nn_distances.max()) if len(all_nn_distances) else args.max_distance * 5
+    bin_width = max(1.0, args.max_distance / 20)
     bins = np.arange(0, max_dist + bin_width, bin_width)
     ax_hist.hist(all_nn_distances, bins=bins, color="steelblue", edgecolor="none", alpha=0.85)
-    ax_hist.axvline(args.threshold, color="crimson", linewidth=1.5,
-                    linestyle="--", label=f"Threshold = {args.threshold:.0f} Å")
+    ax_hist.axvline(args.max_distance, color="crimson", linewidth=1.5,
+                    linestyle="--", label=f"Max = {args.max_distance:.0f} Å")
+    if args.min_distance is not None:
+        ax_hist.axvline(args.min_distance, color="darkorange", linewidth=1.5,
+                        linestyle="--", label=f"Min = {args.min_distance:.0f} Å")
     ax_hist.set_xlabel("Nearest-neighbour distance (Å)")
     ax_hist.set_ylabel("Number of particles (set A)")
     ax_hist.set_title("Distance histogram")
@@ -252,18 +258,26 @@ with job.run():
     sorted_d = np.sort(all_nn_distances)
     cdf = np.arange(1, len(sorted_d) + 1) / len(sorted_d)
     ax_cdf.plot(sorted_d, cdf * 100, color="steelblue", linewidth=1.5)
-    ax_cdf.axvline(args.threshold, color="crimson", linewidth=1.5,
-                   linestyle="--", label=f"Threshold = {args.threshold:.0f} Å")
-    frac_below = float(np.mean(all_nn_distances <= args.threshold)) * 100
+    ax_cdf.axvline(args.max_distance, color="crimson", linewidth=1.5,
+                   linestyle="--", label=f"Max = {args.max_distance:.0f} Å")
+    frac_below = float(np.mean(all_nn_distances <= args.max_distance)) * 100
     ax_cdf.axhline(frac_below, color="crimson", linewidth=1.0, linestyle=":")
+    if args.min_distance is not None:
+        ax_cdf.axvline(args.min_distance, color="darkorange", linewidth=1.5,
+                       linestyle="--", label=f"Min = {args.min_distance:.0f} Å")
+        frac_above_min = float(np.mean(all_nn_distances >= args.min_distance)) * 100
+        ax_cdf.axhline(frac_above_min, color="darkorange", linewidth=1.0, linestyle=":")
     ax_cdf.set_xlabel("Nearest-neighbour distance (Å)")
     ax_cdf.set_ylabel("Cumulative % of set-A particles")
     ax_cdf.set_title("Cumulative distribution (CDF)")
     ax_cdf.set_ylim(0, 100)
     ax_cdf.legend(fontsize=8)
 
+    range_str = f"{min_str}–{args.max_distance:.0f} Å"
     fig.tight_layout()
-    job.log_plot(fig, f"NN-distance distribution  |  {len(paired_idx_A):,} pairs ≤ {args.threshold:.0f} Å")
+    fig.savefig(job.dir() / "nn_distance_plot.pdf", bbox_inches="tight")
+    fig.savefig(job.dir() / "nn_distance_plot.png", bbox_inches="tight", dpi=150)
+    job.log_plot(fig, f"NN-distance distribution  |  {len(paired_idx_A):,} pairs in [{range_str}]")
     plt.close(fig)
 
     ###########################################################################
