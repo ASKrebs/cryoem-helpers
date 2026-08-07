@@ -76,21 +76,43 @@ cs_base_url = "https://myurl:443"  # <-- edit this
 ###############################################################################
 
 def _autodetect_output(project, job_uid: str, hint: Optional[str]) -> str:
-    """Return the output group name, auto-detecting from .csg files when needed."""
+    """Return the output group name, auto-detecting from .csg files when needed.
+
+    Priority order:
+      1. particles_selected  (2D/3D select jobs)
+      2. particles           (most other jobs)
+      3. particle            (some job types)
+      4. split outputs       (split jobs)
+    'particles_rejected' is always skipped.
+    """
     if hint is not None:
         return hint
     project_dir = Path(project.dir)
     job_dir = project_dir / job_uid
-    csg_files = (
-        sorted(job_dir.glob("*_particles.csg"))
-        + sorted(job_dir.glob("*_particle.csg"))
-        + sorted(job_dir.glob("*_split_*.csg"))
-    )
-    if csg_files:
-        m = re.match(r"J\d+_(.+?)(?:\.csg)$", csg_files[0].name)
+    # Gather all particle .csg files, excluding rejected ones
+    candidates = [
+        f for f in sorted(job_dir.glob("*_particle*.csg"))
+        if "rejected" not in f.name
+    ]
+    # Sort so that _selected comes before plain _particles, _particles before others
+    def _priority(f):
+        name = f.name
+        if "_particles_selected" in name:
+            return 0
+        if re.search(r"_particles\.csg$", name):
+            return 1
+        if re.search(r"_particle\.csg$", name):
+            return 2
+        return 3
+    candidates.sort(key=_priority)
+    # Also accept split outputs if nothing else matched
+    if not candidates:
+        candidates = sorted(job_dir.glob("*_split_*.csg"))
+    if candidates:
+        m = re.match(r"J\d+_(.+?)(?:\.csg)$", candidates[0].name)
         if m:
             detected = m.group(1)
-            print(f"  Auto-detected output '{detected}' from '{csg_files[0].name}'")
+            print(f"  Auto-detected output '{detected}' from '{candidates[0].name}'")
             return detected
     print(f"  Could not auto-detect output for {job_uid}, falling back to 'particles'")
     return "particles"
